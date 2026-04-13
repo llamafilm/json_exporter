@@ -22,15 +22,16 @@ import (
 
 // Metric contains values that define a metric
 type Metric struct {
-	Name           string
-	Path           string
-	Labels         map[string]string
-	Type           ScrapeType
-	ValueType      ValueType
-	EpochTimestamp string
-	Help           string
-	Values         map[string]string
-	IncludeRegex   string
+	Name            string
+	Path            string
+	Labels          map[string]string
+	Type            ScrapeType
+	ValueType       ValueType
+	EpochTimestamp  string
+	Help            string
+	Values          map[string]string
+	IncludeRegex    string
+	AllowMissingKey bool `yaml:"allow_missing_key,omitempty"`
 }
 
 type ScrapeType string

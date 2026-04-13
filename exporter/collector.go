@@ -16,12 +16,10 @@ package exporter
 import (
 	"bytes"
 	"encoding/json"
-	"fmt"
+	"log/slog"
 	"regexp"
 	"time"
 
-	"github.com/go-kit/log"
-	"github.com/go-kit/log/level"
 	"github.com/prometheus-community/json_exporter/config"
 	"github.com/prometheus/client_golang/prometheus"
 	"k8s.io/client-go/util/jsonpath"
@@ -30,7 +28,7 @@ import (
 type JSONMetricCollector struct {
 	JSONMetrics []JSONMetric
 	Data        []byte
-	Logger      log.Logger
+	Logger      *slog.Logger
 }
 
 type JSONMetric struct {
@@ -42,6 +40,7 @@ type JSONMetric struct {
 	ValueType              prometheus.ValueType
 	EpochTimestampJSONPath string
 	IncludeRegex           *regexp.Regexp
+	AllowMissingKey        bool
 }
 
 func (mc JSONMetricCollector) Describe(ch chan<- *prometheus.Desc) {
@@ -54,17 +53,20 @@ func (mc JSONMetricCollector) Collect(ch chan<- prometheus.Metric) {
 	for _, m := range mc.JSONMetrics {
 		switch m.Type {
 		case config.ValueScrape:
-			value, err := extractValue(mc.Logger, mc.Data, m.KeyJSONPath, false)
+			value, missing, err := extractValue(mc.Logger, mc.Data, m.KeyJSONPath, false, m.AllowMissingKey)
 			if err != nil {
-				level.Error(mc.Logger).Log("msg", "Failed to extract value for metric", "path", m.KeyJSONPath, "err", err, "metric", m.Desc)
+				mc.Logger.Error("Failed to extract value for metric", "path", m.KeyJSONPath, "err", err, "metric", m.Desc)
 				continue
 			}
-			if m.IncludeRegex != nil {
-				if value = m.IncludeRegex.FindString(value); value == "" {
-					level.Error(mc.Logger).Log("msg", fmt.Sprintf("No matching for this pattern '%s'", m.IncludeRegex.String()))
-					continue
-				}
+			if missing {
+				continue
 			}
+		if m.IncludeRegex != nil {
+			if value = m.IncludeRegex.FindString(value); value == "" {
+				mc.Logger.Error("No matching for this pattern", "pattern", m.IncludeRegex.String())
+				continue
+			}
+		}
 			if floatValue, err := SanitizeValue(value); err == nil {
 				metric := prometheus.MustNewConstMetric(
 					m.Desc,
@@ -74,14 +76,17 @@ func (mc JSONMetricCollector) Collect(ch chan<- prometheus.Metric) {
 				)
 				ch <- timestampMetric(mc.Logger, m, mc.Data, metric)
 			} else {
-				level.Error(mc.Logger).Log("msg", "Failed to convert extracted value to float64", "path", m.KeyJSONPath, "value", value, "err", err, "metric", m.Desc)
+				mc.Logger.Error("Failed to convert extracted value to float64", "path", m.KeyJSONPath, "value", value, "err", err, "metric", m.Desc)
 				continue
 			}
 
 		case config.ObjectScrape:
-			values, err := extractValue(mc.Logger, mc.Data, m.KeyJSONPath, true)
+			values, missing, err := extractValue(mc.Logger, mc.Data, m.KeyJSONPath, true, m.AllowMissingKey)
 			if err != nil {
-				level.Error(mc.Logger).Log("msg", "Failed to extract json objects for metric", "err", err, "metric", m.Desc)
+				mc.Logger.Error("Failed to extract json objects for metric", "err", err, "metric", m.Desc)
+				continue
+			}
+			if missing {
 				continue
 			}
 
@@ -90,12 +95,15 @@ func (mc JSONMetricCollector) Collect(ch chan<- prometheus.Metric) {
 				for _, data := range jsonData {
 					jdata, err := json.Marshal(data)
 					if err != nil {
-						level.Error(mc.Logger).Log("msg", "Failed to marshal data to json", "path", m.ValueJSONPath, "err", err, "metric", m.Desc, "data", data)
+						mc.Logger.Error("Failed to marshal data to json", "path", m.ValueJSONPath, "err", err, "metric", m.Desc, "data", data)
 						continue
 					}
-					value, err := extractValue(mc.Logger, jdata, m.ValueJSONPath, false)
+					value, missing, err := extractValue(mc.Logger, jdata, m.ValueJSONPath, false, m.AllowMissingKey)
 					if err != nil {
-						level.Error(mc.Logger).Log("msg", "Failed to extract value for metric", "path", m.ValueJSONPath, "err", err, "metric", m.Desc)
+						mc.Logger.Error("Failed to extract value for metric", "path", m.ValueJSONPath, "err", err, "metric", m.Desc)
+						continue
+					}
+					if missing {
 						continue
 					}
 
@@ -108,23 +116,23 @@ func (mc JSONMetricCollector) Collect(ch chan<- prometheus.Metric) {
 						)
 						ch <- timestampMetric(mc.Logger, m, jdata, metric)
 					} else {
-						level.Error(mc.Logger).Log("msg", "Failed to convert extracted value to float64", "path", m.ValueJSONPath, "value", value, "err", err, "metric", m.Desc)
+						mc.Logger.Error("Failed to convert extracted value to float64", "path", m.ValueJSONPath, "value", value, "err", err, "metric", m.Desc)
 						continue
 					}
 				}
 			} else {
-				level.Error(mc.Logger).Log("msg", "Failed to convert extracted objects to json", "err", err, "metric", m.Desc)
+				mc.Logger.Error("Failed to convert extracted objects to json", "err", err, "metric", m.Desc)
 				continue
 			}
 		default:
-			level.Error(mc.Logger).Log("msg", "Unknown scrape config type", "type", m.Type, "metric", m.Desc)
+			mc.Logger.Error("Unknown scrape config type", "type", m.Type, "metric", m.Desc)
 			continue
 		}
 	}
 }
 
-// Returns the last matching value at the given json path
-func extractValue(logger log.Logger, data []byte, path string, enableJSONOutput bool) (string, error) {
+// Returns the last matching value at the given json path and a flag if the path was missing
+func extractValue(logger *slog.Logger, data []byte, path string, enableJSONOutput, allowMissingKey bool) (string, bool, error) {
 	var jsonData interface{}
 	buf := new(bytes.Buffer)
 
@@ -132,55 +140,66 @@ func extractValue(logger log.Logger, data []byte, path string, enableJSONOutput 
 	if enableJSONOutput {
 		j.EnableJSONOutput(true)
 	}
+	if allowMissingKey {
+		j.AllowMissingKeys(true)
+	}
 
 	if err := json.Unmarshal(data, &jsonData); err != nil {
-		level.Error(logger).Log("msg", "Failed to unmarshal data to json", "err", err, "data", data)
-		return "", err
+		logger.Error("Failed to unmarshal data to json", "err", err, "data", data)
+		return "", false, err
 	}
 
 	if err := j.Parse(path); err != nil {
-		level.Error(logger).Log("msg", "Failed to parse jsonpath", "err", err, "path", path, "data", data)
-		return "", err
+		logger.Error("Failed to parse jsonpath", "err", err, "path", path, "data", data)
+		return "", false, err
 	}
 
 	if err := j.Execute(buf, jsonData); err != nil {
-		level.Error(logger).Log("msg", "Failed to execute jsonpath", "err", err, "path", path, "data", data)
-		return "", err
+		logger.Error("Failed to execute jsonpath", "err", err, "path", path, "data", data)
+		return "", false, err
+	}
+	if buf.Len() == 0 && allowMissingKey {
+		return "", true, nil
 	}
 
 	// Since we are finally going to extract only float64, unquote if necessary
 	if res, err := jsonpath.UnquoteExtend(buf.String()); err == nil {
-		return res, nil
+		return res, false, nil
 	}
 
-	return buf.String(), nil
+	return buf.String(), false, nil
 }
 
 // Returns the list of labels created from the list of provided json paths
-func extractLabels(logger log.Logger, data []byte, paths []string) []string {
+func extractLabels(logger *slog.Logger, data []byte, paths []string) []string {
 	labels := make([]string, len(paths))
 	for i, path := range paths {
-		if result, err := extractValue(logger, data, path, false); err == nil {
+		if result, _, err := extractValue(logger, data, path, false, false); err == nil {
 			labels[i] = result
 		} else {
-			level.Error(logger).Log("msg", "Failed to extract label value", "err", err, "path", path, "data", data)
+			logger.Error("Failed to extract label value", "err", err, "path", path, "data", data)
 		}
 	}
 	return labels
 }
 
-func timestampMetric(logger log.Logger, m JSONMetric, data []byte, pm prometheus.Metric) prometheus.Metric {
+func timestampMetric(logger *slog.Logger, m JSONMetric, data []byte, pm prometheus.Metric) prometheus.Metric {
 	if m.EpochTimestampJSONPath == "" {
 		return pm
 	}
-	ts, err := extractValue(logger, data, m.EpochTimestampJSONPath, false)
+	ts, missing, err := extractValue(logger, data, m.EpochTimestampJSONPath, false, m.AllowMissingKey)
 	if err != nil {
-		level.Error(logger).Log("msg", "Failed to extract timestamp for metric", "path", m.KeyJSONPath, "err", err, "metric", m.Desc)
+		logger.Error("Failed to extract timestamp for metric", "path", m.KeyJSONPath, "err", err, "metric", m.Desc)
 		return pm
 	}
+
+	if missing {
+		return pm
+	}
+
 	epochTime, err := SanitizeIntValue(ts)
 	if err != nil {
-		level.Error(logger).Log("msg", "Failed to parse timestamp for metric", "path", m.KeyJSONPath, "err", err, "metric", m.Desc)
+		logger.Error("Failed to parse timestamp for metric", "path", m.KeyJSONPath, "err", err, "metric", m.Desc)
 		return pm
 	}
 	timestamp := time.UnixMilli(epochTime)
